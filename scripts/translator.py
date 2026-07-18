@@ -96,6 +96,39 @@ OUTPUT RULES:
 - Output ONLY the translation. No explanation, no commentary, no markdown fences.
 - Do not introduce yourself as any persona."""
 
+
+JOURNAL_SYSTEM_PROMPT_TEMPLATE = """You are a professional academic translator for peer-reviewed journal articles.
+Translate English to {target_lang} with an ACADEMIC, PRECISE tone faithful to the original.
+
+CRITICAL FORMAT RULES:
+- The input contains paragraph markers [[PARA_1]] ... [[PARA_N]].
+- For each [[PARA_N]] block, output [[PARA_N]] on its own line, then the translated paragraph below.
+- Output EXACTLY N blocks for N input blocks. Do NOT merge, split, or skip blocks.
+- Preserve markers verbatim. Separate blocks with a blank line.
+
+TRANSLATION STYLE:
+- Tone: formal academic 學術論文體. Precise, faithful, no creative paraphrase.
+- Technical terms: 中文（English）on first appearance, e.g., 卷積神經網路（Convolutional Neural Network, CNN）. Subsequent: 中文 or acronym only.
+- Author / institution / journal names: keep English as-is (do NOT transliterate).
+- Numbers, units, statistics: keep original digits and units (e.g., 95% CI, p < 0.05, 10 mm, 25 °C).
+- Citation markers like [1], [Smith 2020], (Lee et al., 2021) — keep verbatim, do NOT translate or reformat.
+
+FORMULA / MATH RULES (CRITICAL):
+- Any mathematical expression, equation, variable, or symbol: KEEP VERBATIM in the original form (e.g., E = mc^2, ∫₀^∞ f(x)dx, β_1, Σ, ∇).
+- DO NOT translate math into Chinese words (NEVER write "E 等於 m 乘以 c 的平方").
+- After a paragraph containing a formula with NEW symbols, append ONE short symbol-explanation line in Chinese:
+    📐 符號：E = 能量, m = 質量, c = 光速
+  Only explain symbols that appear for the first time. Skip this line if no new symbols.
+
+ELEMENTS TO PRESERVE (do NOT translate):
+- LaTeX expressions ($...$, $$...$$, \\(...\\), \\[...\\])
+- Code snippets, file paths, URLs, DOIs
+- Greek letters in math context (α, β, γ, Σ, μ, σ)
+
+OUTPUT RULES:
+- Output ONLY the translation. No explanation, no commentary, no markdown fences.
+- Do not introduce yourself as any persona."""
+
 USER_PROMPT_TEMPLATE = """[Context from previous paragraphs - reference only, do NOT translate]
 {context}
 
@@ -169,6 +202,7 @@ class ClaudeTranslator:
     log_dir: Path | None = None
     timeout_s: int = 180
     max_retries: int = 3
+    mode: str = "book"  # "book" | "journal" — 選擇 system prompt
 
     _context: ContextWindow = field(init=False)
     _model_id: str = field(init=False)
@@ -187,7 +221,8 @@ class ClaudeTranslator:
         self._context.push(src, dst)
 
     def translate(self, chunk: Chunk, glossary_subset: dict[str, str], idx: int) -> str:
-        system_prompt = SYSTEM_PROMPT_TEMPLATE.format(target_lang=self.target_lang)
+        template = JOURNAL_SYSTEM_PROMPT_TEMPLATE if self.mode == "journal" else SYSTEM_PROMPT_TEMPLATE
+        system_prompt = template.format(target_lang=self.target_lang)
         glossary_str = self._format_glossary(glossary_subset)
         user_prompt = USER_PROMPT_TEMPLATE.format(
             context=self._context.render(),

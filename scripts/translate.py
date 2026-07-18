@@ -3,6 +3,8 @@
 CLI 範例：
     python translate.py --book ~/Documents/books/foo.epub --model sonnet --glossary glossary/finance.yaml
     python translate.py --book foo.epub --dry-run
+    python translate.py --book paper.pdf            # PDF → 雙語 Markdown (.md)
+    python translate.py --book paper.pdf --mode journal  # 明確指定 journal mode
 """
 from __future__ import annotations
 
@@ -11,22 +13,45 @@ import sys
 import time
 from pathlib import Path
 
+# Windows PowerShell 預設 cp950 印不出 ✓ / 中文 → 強制 UTF-8
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 SKILL_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
 from loader import EpubLoader
+from pdf_loader import PdfLoader
 from chunker import Chunker
 from translator import ClaudeTranslator, MODEL_MAP, AUPRefuseError
 from glossary import Glossary
 from state import State
 
 
+SUPPORTED_EXTS = {".epub", ".pdf"}
+# 副檔名 → (loader class, 預設輸出副檔名, 預設 translator mode)
+# PDF 預設輸出 .docx（雙語 Word，表格可畫、好閱讀）；可用 --output-format md 改回 Markdown
+FORMAT_MAP = {
+    ".epub": (EpubLoader, ".epub", "book"),
+    ".pdf":  (PdfLoader,  ".docx", "journal"),
+}
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="EPUB 英→雙語翻譯（走 claude -p 訂閱額度）")
-    p.add_argument("--book", required=True, help="epub 路徑")
+    p = argparse.ArgumentParser(description="EPUB/PDF 英→雙語翻譯（走 claude -p 訂閱額度）")
+    p.add_argument("--book", required=True, help="epub 或 pdf 路徑")
     p.add_argument("--lang", default="Traditional Chinese")
     p.add_argument("--model", default="opus", choices=list(MODEL_MAP.keys()))
-    p.add_argument("--out", default=None, help="輸出路徑，預設 {book}_bilingual.epub")
+    p.add_argument("--out", default=None,
+                   help="輸出路徑。預設 epub→{book}_bilingual.epub / pdf→{book}_bilingual.md")
+    p.add_argument("--mode", default=None, choices=["book", "journal"],
+                   help="翻譯風格。預設 epub=book（敘事流暢）/ pdf=journal（學術精確 + 公式保留）")
+    p.add_argument("--output-format", default=None, choices=["docx", "md"],
+                   help="PDF 輸出格式。預設 docx（雙語 Word，表格可畫、好閱讀）；可選 md（雙語 Markdown）")
     p.add_argument("--glossary", default=None, help="yaml glossary 路徑")
     p.add_argument("--chunk-tokens", type=int, default=1500)
     p.add_argument("--context-paragraphs", type=int, default=5)
@@ -34,25 +59,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-chunks", type=int, default=0, help="只跑前 N chunks（smoke test 用，0=全跑）")
     p.add_argument("--force", action="store_true",
-                   help="忽略已翻檢測，強制重跑（預設遇到已存在 _bilingual.epub 直接 skip 省 token）")
+                   help="忽略已翻檢測，強制重跑（預設遇到已存在 _bilingual.* 直接 skip 省 token）")
     return p.parse_args()
 
 
-def find_existing_translations(book_path: Path, out_path: Path) -> list[Path]:
-    """掃常見位置看 {stem}_bilingual.epub 是否已存在（省 token 已翻檢測）。
+def find_existing_translations(book_path: Path, out_path: Path, out_ext: str) -> list[Path]:
+    """掃常見位置看 {stem}_bilingual{out_ext} 是否已存在（省 token 已翻檢測）。
+
+    out_ext 例如 ".epub" 或 ".md"。
 
     搜尋順序：
     1. out_path 本身（同源資料夾）
     2. book_path 同目錄
-    3. env var `BILINGUAL_BOOKS_DIR` 指定的目錄（多個用 os.pathsep 分隔；Mac/Linux=`:`, Win=`;`）
-       例：Mac/Linux → `export BILINGUAL_BOOKS_DIR="$HOME/Documents/books:$HOME/Downloads/books"`
-       例：Windows   → `set BILINGUAL_BOOKS_DIR=D:\\books;C:\\Users\\Me\\Downloads\\books`
-       未設則預設只搜 `~/Downloads/books`
-    4. SKILL/runs/{stem}/temp_bilingual.epub（半翻過的）
+    3. env var `BILINGUAL_BOOKS_DIR` 指定的目錄（多個用 os.pathsep 分隔）
+    4. SKILL/runs/{stem}/temp_bilingual{out_ext}（半翻過的）
     """
     import os
     stem = book_path.stem
-    target_name = f"{stem}_bilingual.epub"
+    target_name = f"{stem}_bilingual{out_ext}"
     candidates = []
 
     if out_path.exists():
@@ -71,7 +95,6 @@ def find_existing_translations(book_path: Path, out_path: Path) -> list[Path]:
     for root in search_roots:
         if not root.exists():
             continue
-        # 只掃 2 層深，避免太慢
         for level1 in root.iterdir():
             if not level1.is_dir():
                 continue
@@ -80,7 +103,7 @@ def find_existing_translations(book_path: Path, out_path: Path) -> list[Path]:
                 if cand.exists() and cand not in candidates:
                     candidates.append(cand)
 
-    temp = SKILL_DIR / "runs" / stem / "temp_bilingual.epub"
+    temp = SKILL_DIR / "runs" / stem / f"temp_bilingual{out_ext}"
     if temp.exists():
         candidates.append(temp)
 
@@ -107,38 +130,49 @@ def main() -> int:
     if not book_path.exists():
         print(f"ERROR: book not found: {book_path}", file=sys.stderr)
         return 2
-    if book_path.suffix.lower() != ".epub":
-        print(f"ERROR: P0 只支援 .epub（got {book_path.suffix}）", file=sys.stderr)
+    ext = book_path.suffix.lower()
+    if ext not in SUPPORTED_EXTS:
+        print(f"ERROR: 不支援 {ext}，目前支援 {sorted(SUPPORTED_EXTS)}", file=sys.stderr)
         return 2
 
-    out_path = Path(args.out) if args.out else book_path.with_name(f"{book_path.stem}_bilingual.epub")
+    LoaderClass, out_ext, default_mode = FORMAT_MAP[ext]
+    mode = args.mode or default_mode
+
+    # PDF 輸出格式（docx 預設 / md 可選）→ 決定 out_ext
+    output_format = None
+    if ext == ".pdf":
+        output_format = args.output_format or "docx"
+        out_ext = ".docx" if output_format == "docx" else ".md"
+
+    out_path = Path(args.out) if args.out else book_path.with_name(f"{book_path.stem}_bilingual{out_ext}")
     run_dir = SKILL_DIR / "runs" / book_path.stem
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "log").mkdir(exist_ok=True)
+    temp_name = f"temp_bilingual{out_ext}"
 
-    # 已翻檢測 — 省 token 鐵律：除非 --force，遇到已存在 _bilingual.epub 直接 skip
+    # 已翻檢測 — 省 token 鐵律：除非 --force，遇到已存在 _bilingual.* 直接 skip
     if not args.force:
         from datetime import datetime
-        existing = find_existing_translations(book_path, out_path)
-        # 過濾掉 temp_bilingual.epub（半成品，不算 done）
-        final = [p for p in existing if p.name != "temp_bilingual.epub"]
+        existing = find_existing_translations(book_path, out_path, out_ext)
+        final = [p for p in existing if p.name != temp_name]
         if final:
-            print(f"\n[已翻過] {book_path.name} 之前已翻譯，發現 {len(final)} 個 _bilingual.epub：")
+            print(f"\n[已翻過] {book_path.name} 之前已翻譯，發現 {len(final)} 個 _bilingual{out_ext}：")
             for p in final:
                 sz_mb = p.stat().st_size / 1024 / 1024
                 mt = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
                 print(f"    {p}  ({sz_mb:.1f} MB, {mt})")
             print(f"[skip] 不重跑省 token。如要強制重翻：加 --force")
             return 0
-        # temp_bilingual 存在 = 半翻過 → 提示但繼續（resume 邏輯接得回）
-        temp_only = [p for p in existing if p.name == "temp_bilingual.epub"]
+        temp_only = [p for p in existing if p.name == temp_name]
         if temp_only:
             print(f"[half-translated] 偵測到 {temp_only[0]} — resume 會接續未完成的 chunks")
 
-    print(f"[load] {book_path.name}")
-    loader = EpubLoader(book_path)
+    fmt_note = f", output={output_format}" if output_format else ""
+    print(f"[load] {book_path.name}  (format={ext}, mode={mode}{fmt_note})")
+    loader = LoaderClass(book_path, output_format=output_format) if ext == ".pdf" else LoaderClass(book_path)
     paragraphs = loader.extract_paragraphs()
-    print(f"[load] {len(paragraphs)} translatable paragraphs across {loader.n_chapters} chapters")
+    unit_label = "pages" if ext == ".pdf" else "chapters"
+    print(f"[load] {len(paragraphs)} translatable paragraphs across {loader.n_chapters} {unit_label}")
 
     chunker = Chunker(max_tokens=args.chunk_tokens)
     chunks = chunker.build(paragraphs)
@@ -167,6 +201,7 @@ def main() -> int:
         target_lang=args.lang,
         context_paragraphs=args.context_paragraphs,
         log_dir=run_dir / "log",
+        mode=mode,
     )
 
     completed = state.completed_indices()
@@ -206,8 +241,8 @@ def main() -> int:
         print(f" ✓ ({translator.last_elapsed_s:.1f}s) ETA: {int(eta_s//60)}m")
 
         if (i + 1) % 20 == 0:
-            loader.write_temp_bilingual(state.all_translations(), run_dir / "temp_bilingual.epub")
-            print(f"[checkpoint] temp_bilingual.epub 寫出")
+            loader.write_temp_bilingual(state.all_translations(), run_dir / temp_name)
+            print(f"[checkpoint] {temp_name} 寫出")
 
     loader.write_final_bilingual(state.all_translations(), out_path)
     elapsed = int(time.time() - t_start)
